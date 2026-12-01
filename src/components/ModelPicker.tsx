@@ -77,7 +77,7 @@ export function ModelPicker(props: ModelPickerProps) {
         style={styles.overlay}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessible={false} />
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessible={false} tabIndex={-1} />
         <View style={styles.sheet} accessibilityViewIsModal>
           <View style={styles.header}>
             <Text style={styles.title} accessibilityRole="header">{title}</Text>
@@ -162,6 +162,7 @@ export function ModelPicker(props: ModelPickerProps) {
                 <Pressable
                   accessibilityRole={multiple ? "checkbox" : "radio"}
                   accessibilityState={{ checked: selected }}
+                  aria-checked={selected}
                   accessibilityLabel={`${item.label || item.id}，${protocol} 协议`}
                   onPress={() => choose(item.id)}
                   style={[styles.item, selected && styles.activeItem]}
@@ -187,7 +188,9 @@ export function ModelPicker(props: ModelPickerProps) {
 
           {props.mode === "multiple" && (
             <View style={styles.footer}>
-              <Text style={styles.count} accessibilityLiveRegion="polite">已选 {draft.size} 个</Text>
+              <Text style={styles.count} accessibilityLiveRegion="polite">
+                {draft.size ? `已选 ${draft.size} 个` : "请保留至少一个模型"}
+              </Text>
               <Pressable
                 accessibilityRole="button"
                 disabled={draft.size === 0}

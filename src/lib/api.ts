@@ -731,17 +731,22 @@ export async function fetchModelCatalog(config: ModelCatalogConfig): Promise<Mod
   if (officialGeminiOrigin) return fetchGeminiModelCatalog(officialGeminiOrigin, config);
 
   // 网关通常列出所有模型，不受当前生图模型所用协议影响。
+  let openAiError: unknown;
   try {
-    return await fetchOpenAiModelCatalog(baseUrl, config);
-  } catch (openAiError) {
-    if (config.signal?.aborted) throw openAiError;
-    try {
-      return await fetchGeminiModelCatalog(baseUrl, config);
-    } catch (geminiError) {
-      if (config.signal?.aborted) throw geminiError;
-      const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
-      throw new Error(`OpenAI 模型目录：${reason(openAiError)}\nGemini 模型目录：${reason(geminiError)}`);
-    }
+    const models = await fetchOpenAiModelCatalog(baseUrl, config);
+    if (models.length) return models;
+  } catch (error) {
+    if (config.signal?.aborted) throw error;
+    openAiError = error;
+  }
+
+  try {
+    return await fetchGeminiModelCatalog(baseUrl, config);
+  } catch (geminiError) {
+    if (config.signal?.aborted) throw geminiError;
+    if (!openAiError) return [];
+    const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+    throw new Error(`OpenAI 模型目录：${reason(openAiError)}\nGemini 模型目录：${reason(geminiError)}`);
   }
 }
 
