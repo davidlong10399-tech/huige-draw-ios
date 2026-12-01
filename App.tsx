@@ -35,7 +35,7 @@ import {
   editImage,
   generateImage,
   health,
-  fetchImageModels,
+  fetchModelCatalog,
   imageModelChipLabel,
   inferImageProtocol,
   DEFAULT_API_BASE,
@@ -51,6 +51,8 @@ import {
   optimizePrompt,
   RefImage,
 } from "./src/lib/api";
+import { ModelPicker, type ModelPickerItem } from "./src/components/ModelPicker";
+import type { ModelCatalogEntry } from "./src/lib/model-catalog";
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -62,7 +64,7 @@ type SavedConfig = {
   imageModel?: string;
   imageQuality?: string;
   imageProtocol?: string;
-  imageModels?: { id?: string; protocol?: string }[];
+  imageModels?: { id?: string; protocol?: string; label?: string; category?: string }[];
   textApiBase?: string;
   textApiKey?: string;
   textModel?: string;
@@ -93,6 +95,14 @@ const DEFAULT_TEXT_API_BASE =
 const DEFAULT_TEXT_API_KEY = "";
 const DEFAULT_IMAGE_MODEL_VALUE =
   process.env.EXPO_PUBLIC_HUIGE_IMAGE_MODEL || DEFAULT_IMAGE_MODEL;
+const INITIAL_IMAGE_MODELS: ModelPickerItem[] = DEFAULT_IMAGE_MODEL_OPTIONS.some(
+  (model) => model.id === DEFAULT_IMAGE_MODEL_VALUE,
+)
+  ? DEFAULT_IMAGE_MODEL_OPTIONS
+  : [
+      ...DEFAULT_IMAGE_MODEL_OPTIONS,
+      { id: DEFAULT_IMAGE_MODEL_VALUE, protocol: inferImageProtocol(DEFAULT_IMAGE_MODEL_VALUE) },
+    ];
 const DEFAULT_TEXT_MODEL_VALUE =
   process.env.EXPO_PUBLIC_HUIGE_TEXT_MODEL || DEFAULT_ASSISTANT_MODEL;
 const DEFAULT_PROMPT_PLAZA_URL = "https://opennana.com/awesome-prompt-gallery";
@@ -210,6 +220,32 @@ function nonEmpty(value: unknown) {
   return typeof value === "string" && value.trim() ? value.trim() : "";
 }
 
+function savedImageModels(config: SavedConfig, activeId: string): ModelPickerItem[] {
+  const models = new Map<string, ModelPickerItem>();
+  const savedOptions = Array.isArray(config.imageModels) && config.imageModels.length
+    ? config.imageModels
+    : INITIAL_IMAGE_MODELS;
+  for (const model of savedOptions) {
+    const id = nonEmpty(model?.id);
+    if (!id || models.has(id)) continue;
+    const { category, label, protocol } = model;
+    models.set(id, {
+      id,
+      protocol: protocol === "openai" || protocol === "gemini" ? protocol : inferImageProtocol(id),
+      label: nonEmpty(label) || undefined,
+      category: category === "image" || category === "text" || category === "other"
+        ? category
+        : undefined,
+    });
+  }
+  const activeOption = models.get(activeId);
+  const protocol = config.imageProtocol === "openai" || config.imageProtocol === "gemini"
+    ? config.imageProtocol
+    : activeOption?.protocol ?? inferImageProtocol(activeId);
+  models.set(activeId, { ...activeOption, id: activeId, protocol });
+  return [...models.values()];
+}
+
 function sameBaseUrl(a: string, b: string) {
   return a.trim().replace(/\/v1\/?$/, "").replace(/\/$/, "") ===
     b.trim().replace(/\/v1\/?$/, "").replace(/\/$/, "");
@@ -310,12 +346,14 @@ export default function App() {
   const [imageApiBase, setImageApiBase] = useState(DEFAULT_IMAGE_API_BASE);
   const [imageApiKey, setImageApiKey] = useState(DEFAULT_IMAGE_API_KEY);
   const [imageModel, setImageModel] = useState(DEFAULT_IMAGE_MODEL_VALUE);
-  const [imageProtocol, setImageProtocol] = useState<ImageProtocol>("openai");
-  const [imageModelOptions, setImageModelOptions] = useState<ImageModelOption[]>(
-    DEFAULT_IMAGE_MODEL_OPTIONS,
+  const [imageModelOptions, setImageModelOptions] = useState<ModelPickerItem[]>(
+    INITIAL_IMAGE_MODELS,
   );
-  const [fetchedImageModels, setFetchedImageModels] = useState<string[]>([]);
+  const [manualModel, setManualModel] = useState("");
+  const [modelPicker, setModelPicker] = useState<"select" | "manage" | null>(null);
+  const [fetchedImageModels, setFetchedImageModels] = useState<ModelCatalogEntry[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const fetchModelsAbortRef = useRef<AbortController | null>(null);
   const [imageQuality, setImageQuality] = useState<string>(DEFAULT_IMAGE_QUALITY);
   const [textApiBase, setTextApiBase] = useState(DEFAULT_TEXT_API_BASE);
   const [textApiKey, setTextApiKey] = useState(DEFAULT_TEXT_API_KEY);
@@ -355,6 +393,22 @@ export default function App() {
   const progressTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const generateAbortRef = useRef<AbortController | null>(null);
   const plazaWebRef = useRef<WebView>(null);
+
+  const activeImageModel = imageModelOptions.find((model) => model.id === imageModel);
+  const imageProtocol = activeImageModel?.protocol ?? inferImageProtocol(imageModel);
+  const activeModelLabel = activeImageModel?.label || imageModelChipLabel(imageModel);
+  const modelCatalog = useMemo(() => {
+    const models = new Map<string, ModelPickerItem>(fetchedImageModels.map((model) => [model.id, model]));
+    for (const model of imageModelOptions) {
+      const fetched = models.get(model.id);
+      models.set(model.id, {
+        ...model,
+        label: fetched?.label || model.label,
+        category: fetched?.category ?? model.category,
+      });
+    }
+    return models;
+  }, [fetchedImageModels, imageModelOptions]);
 
   const imageConfig: DirectApiConfig = useMemo(
     () => ({
@@ -428,31 +482,9 @@ export default function App() {
               : savedImageBase,
           );
           setImageApiKey(savedImageKey || DEFAULT_IMAGE_API_KEY);
-          // 旧存档默认模型 gpt-image-2 自动迁移到 2.5 默认（flare）；
-          // 用户自定义过的其它模型名保持不动，预设里仍可一键切回旧版。
-          const savedModel =
-            c.imageModel && c.imageModel !== "gpt-image-2"
-              ? c.imageModel
-              : DEFAULT_IMAGE_MODEL_VALUE;
+          const savedModel = nonEmpty(c.imageModel) || DEFAULT_IMAGE_MODEL_VALUE;
           setImageModel(savedModel);
-          setImageProtocol(
-            c.imageProtocol === "gemini" || c.imageProtocol === "openai"
-              ? c.imageProtocol
-              : inferImageProtocol(savedModel),
-          );
-          // 拉取模型勾选列表：旧存档无此字段时回落到内置 GPT 预设三件套。
-          if (Array.isArray(c.imageModels)) {
-            const opts: ImageModelOption[] = c.imageModels
-              .filter((m) => typeof m?.id === "string" && m.id.trim())
-              .map((m) => ({
-                id: (m.id as string).trim(),
-                protocol:
-                  m.protocol === "gemini" || m.protocol === "openai"
-                    ? m.protocol
-                    : inferImageProtocol(m.id),
-              }));
-            setImageModelOptions(opts.length ? opts : DEFAULT_IMAGE_MODEL_OPTIONS);
-          }
+          setImageModelOptions(savedImageModels(c, savedModel));
           const savedQuality = (IMAGE_QUALITY_OPTIONS as readonly string[]).includes(c.imageQuality || "")
             ? (c.imageQuality as string)
             : DEFAULT_IMAGE_QUALITY;
@@ -544,6 +576,15 @@ export default function App() {
     ).catch(() => {});
   }, [hydrated, results]);
 
+  useEffect(() => {
+    setFetchedImageModels([]);
+    setFetchingModels(false);
+    return () => {
+      fetchModelsAbortRef.current?.abort();
+      fetchModelsAbortRef.current = null;
+    };
+  }, [imageApiBase, imageApiKey]);
+
   useEffect(
     () => () => {
       if (progressTimer.current) clearInterval(progressTimer.current);
@@ -612,57 +653,62 @@ export default function App() {
     }
   }, [imageApiKey, imageConfig, imageModel]);
 
-  // 拉取服务端可用生图模型：openai 协议走 /v1/models，gemini 协议走 /v1beta/models。
-  // 拉取成功后与内置 GPT 预设合并去重，用户再按需勾选进 imageModelOptions。
   async function fetchModels() {
     if (!imageApiBase.trim() || !imageApiKey.trim()) {
       return Alert.alert("先配置生图接口", "拉取模型需要先填写 Base 地址和 API Key。");
     }
+    if (fetchModelsAbortRef.current) return;
+    const controller = new AbortController();
+    fetchModelsAbortRef.current = controller;
     setFetchingModels(true);
     try {
-      const list = await fetchImageModels({
+      const list = await fetchModelCatalog({
         apiBase: imageApiBase,
         apiKey: imageApiKey,
-        protocol: imageProtocol,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       setFetchedImageModels(list);
-      if (!list.length) Alert.alert("未发现生图模型", "该接口未返回图像相关模型，可手动切换协议或手动填写模型名。");
+      if (list.length) setModelPicker("manage");
+      else Alert.alert("未发现模型", "该接口返回的模型列表为空。你可以手动添加模型 ID。");
     } catch (e: any) {
-      Alert.alert("拉取模型失败", e?.message || String(e));
+      if (!controller.signal.aborted) Alert.alert("拉取模型失败", e?.message || String(e));
     } finally {
-      setFetchingModels(false);
+      if (fetchModelsAbortRef.current === controller) {
+        fetchModelsAbortRef.current = null;
+        setFetchingModels(false);
+      }
     }
   }
 
-  function toggleFetchedModel(id: string) {
-    const exists = imageModelOptions.some((m) => m.id === id);
-    if (exists) {
-      const next = imageModelOptions.filter((m) => m.id !== id);
-      if (!next.length) return;
-      setImageModelOptions(next);
-      if (imageModel === id) {
-        setImageModel(next[0].id);
-        setImageProtocol(next[0].protocol);
-      }
-    } else {
-      setImageModelOptions([...imageModelOptions, { id, protocol: imageProtocol }]);
-    }
+  function saveModelSelection(ids: string[]) {
+    const next = ids.flatMap((id) => {
+      const model = modelCatalog.get(id);
+      return model ? [model] : [];
+    });
+    if (!next.length) return Alert.alert("请保留一个模型", "创作页需要至少一个可选模型。");
+    setImageModelOptions(next);
+    if (!ids.includes(imageModel)) setImageModel(next[0].id);
+    setModelPicker(null);
   }
 
   function applyProtocol(next: ImageProtocol) {
-    setImageProtocol(next);
     setImageModelOptions((prev) => prev.map((m) =>
       m.id === imageModel ? { ...m, protocol: next } : m,
     ));
-    setFetchedImageModels([]);
   }
 
-  // 选中模型时同步协议状态，保证拉取模型与生成请求走同一协议。
   function selectImageModel(id: string) {
-    const model = imageModelOptions.find((m) => m.id === id);
-    const nextProtocol = model?.protocol ?? inferImageProtocol(id);
+    const model = modelCatalog.get(id) ?? { id, protocol: inferImageProtocol(id) };
+    setImageModelOptions((prev) => prev.some((option) => option.id === id) ? prev : [...prev, model]);
     setImageModel(id);
-    setImageProtocol(nextProtocol);
+  }
+
+  function addManualModel() {
+    const id = manualModel.trim();
+    if (!id) return;
+    selectImageModel(id);
+    setManualModel("");
   }
 
   async function pickImages() {
@@ -1159,25 +1205,15 @@ export default function App() {
 
                 <View style={styles.toolRail}>
                   <Text style={styles.railLabel}>模型</Text>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.optionRow}>
-                    {imageModelOptions.map((m) => {
-                      const active = imageModel === m.id;
-                      return (
-                        <Pressable
-                          key={m.id}
-                          style={[styles.modelChip, active && styles.modelChipActive]}
-                          onPress={() => selectImageModel(m.id)}
-                        >
-                          <Text style={[styles.modelChipText, active && styles.modelChipTextActive]}>
-                            {imageModelChipLabel(m.id)}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                    {!imageModelOptions.length && (
-                      <Text style={styles.modelChipEmpty}>在「我的配置」里拉取或勾选生图模型</Text>
-                    )}
-                  </ScrollView>
+                  <Pressable
+                    style={styles.modelChoice}
+                    accessibilityRole="button"
+                    accessibilityLabel={`选择生图模型，当前 ${imageModel}`}
+                    onPress={() => setModelPicker("select")}
+                  >
+                    <Text style={styles.modelChoiceText} numberOfLines={1}>{activeModelLabel}</Text>
+                    <Ionicons name="chevron-down" size={14} color={C.purple} />
+                  </Pressable>
                 </View>
 
                 <View style={styles.toolRail}>
@@ -1390,7 +1426,7 @@ export default function App() {
                         onPress={() => {
                           setImageApiBase(DEFAULT_IMAGE_API_BASE);
                           setImageApiKey(DEFAULT_IMAGE_API_KEY);
-                          setImageModel(DEFAULT_IMAGE_MODEL_VALUE);
+                          selectImageModel(DEFAULT_IMAGE_MODEL_VALUE);
                           setImageQuality(DEFAULT_IMAGE_QUALITY);
                         }}
                       >
@@ -1433,14 +1469,39 @@ export default function App() {
                       />
                     </View>
                     <View style={styles.field}>
-                      <Text style={styles.fieldLabel}>Model</Text>
+                      <Text style={styles.fieldLabel}>当前模型</Text>
+                      <Pressable
+                        style={styles.modelChoice}
+                        accessibilityRole="button"
+                        accessibilityLabel={`选择生图模型，当前 ${imageModel}`}
+                        onPress={() => setModelPicker("select")}
+                      >
+                        <Text style={styles.modelChoiceText} numberOfLines={1}>{activeModelLabel}</Text>
+                        <Ionicons name="chevron-down" size={14} color={C.purple} />
+                      </Pressable>
+                    </View>
+                    <View style={styles.field}>
+                      <Text style={styles.fieldLabel}>模型 ID</Text>
                       <TextInput
                         style={styles.fieldInput}
                         autoCapitalize="none"
                         autoCorrect={false}
-                        value={imageModel}
-                        onChangeText={setImageModel}
+                        value={manualModel}
+                        onChangeText={setManualModel}
+                        onSubmitEditing={addManualModel}
+                        returnKeyType="done"
+                        placeholder="手动添加模型"
+                        placeholderTextColor={C.muted}
+                        accessibilityLabel="手动添加模型 ID"
                       />
+                      <Pressable
+                        style={[styles.preset, !manualModel.trim() && styles.disabled]}
+                        accessibilityRole="button"
+                        disabled={!manualModel.trim()}
+                        onPress={addManualModel}
+                      >
+                        <Text style={styles.presetText}>添加</Text>
+                      </Pressable>
                     </View>
                     <View style={styles.presets}>
                       {IMAGE_MODEL_PRESETS.map((m) => {
@@ -1458,6 +1519,7 @@ export default function App() {
                         );
                       })}
                     </View>
+                    <Text style={styles.modelProtocolLabel}>当前模型的生图协议</Text>
                     <View style={styles.presets}>
                       {(["openai", "gemini"] as ImageProtocol[]).map((p) => {
                         const active = imageProtocol === p;
@@ -1465,6 +1527,8 @@ export default function App() {
                           <Pressable
                             key={p}
                             style={[styles.preset, active && styles.presetActive]}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
                             onPress={() => applyProtocol(p)}
                           >
                             <Text style={[styles.presetText, active && styles.presetTextActive]}>
@@ -1479,64 +1543,20 @@ export default function App() {
                         style={[styles.fetchModelsBtn, fetchingModels && styles.disabled]}
                         onPress={fetchModels}
                         disabled={fetchingModels}
+                        accessibilityRole="button"
                       >
                         <Text style={styles.fetchModelsText}>
                           {fetchingModels ? "拉取中…" : "拉取模型"}
                         </Text>
                       </Pressable>
-                      <Text style={styles.fetchModelsHint}>
-                        按当前协议从接口获取可用生图模型
-                      </Text>
+                      <Pressable
+                        style={styles.preset}
+                        onPress={() => setModelPicker("manage")}
+                        accessibilityRole="button"
+                      >
+                        <Text style={styles.presetText}>管理模型 · {imageModelOptions.length}</Text>
+                      </Pressable>
                     </View>
-                    {fetchedImageModels.length > 0 && (
-                      <View style={styles.modelPickList}>
-                        <Text style={styles.modelPickTitle}>
-                          勾选需要出现在创作工具里的模型
-                        </Text>
-                        <View>
-                          {fetchedImageModels.map((id) => {
-                            const checked = imageModelOptions.some((m) => m.id === id);
-                            return (
-                              <Pressable
-                                key={id}
-                                style={styles.modelPickItem}
-                                onPress={() => toggleFetchedModel(id)}
-                              >
-                                <Ionicons
-                                  name={checked ? "checkbox" : "square-outline"}
-                                  size={18}
-                                  color={checked ? C.purple : C.muted}
-                                />
-                                <Text style={styles.modelPickId} numberOfLines={2}>
-                                  {id}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
-                        </View>
-                      </View>
-                    )}
-                    <ScrollView
-                      horizontal
-                      showsHorizontalScrollIndicator
-                      contentContainerStyle={styles.modelPresetRow}
-                      style={styles.modelPresetScroll}
-                    >
-                      {imageModelOptions.map((m) => {
-                        const active = imageModel === m.id;
-                        return (
-                          <Pressable
-                            key={m.id}
-                            style={[styles.preset, active && styles.presetActive]}
-                            onPress={() => selectImageModel(m.id)}
-                          >
-                            <Text style={[styles.presetText, active && styles.presetTextActive]}>
-                              {imageModelChipLabel(m.id)}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </ScrollView>
                   </View>
                 )}
                 <Pressable
@@ -1678,6 +1698,29 @@ export default function App() {
             );
           })}
         </View>}
+        {modelPicker === "select" && (
+          <ModelPicker
+            mode="single"
+            title="选择生图模型"
+            items={imageModelOptions}
+            selectedId={imageModel}
+            onSelect={(id) => {
+              selectImageModel(id);
+              setModelPicker(null);
+            }}
+            onClose={() => setModelPicker(null)}
+          />
+        )}
+        {modelPicker === "manage" && (
+          <ModelPicker
+            mode="multiple"
+            title="管理创作模型"
+            items={[...modelCatalog.values()]}
+            selectedIds={imageModelOptions.map((model) => model.id)}
+            onConfirm={saveModelSelection}
+            onClose={() => setModelPicker(null)}
+          />
+        )}
         <Modal
           visible={!!selected}
           animationType="slide"
@@ -2368,23 +2411,21 @@ const styles = StyleSheet.create({
   },
   miniChipText: { color: C.muted, fontSize: 11, fontWeight: "900" },
   miniChipTextActive: { color: C.purple, fontSize: 11, fontWeight: "900" },
-  modelChip: {
-    height: 30,
-    borderRadius: 999,
-    paddingHorizontal: 12,
+  modelChoice: {
+    flex: 1,
+    minHeight: 34,
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(8,12,28,.68)",
+    justifyContent: "space-between",
+    gap: 8,
+    borderRadius: 10,
+    paddingHorizontal: 12,
     borderWidth: 1,
-    borderColor: "rgba(255,255,255,.08)",
-  },
-  modelChipActive: {
     backgroundColor: "rgba(142,162,255,.18)",
-    borderColor: "rgba(142,162,255,.55)",
+    borderColor: "rgba(142,162,255,.42)",
   },
-  modelChipText: { color: C.muted, fontSize: 12, fontWeight: "900" },
-  modelChipTextActive: { color: C.purple, fontSize: 12, fontWeight: "900" },
-  modelChipEmpty: { color: C.muted, fontSize: 11, fontWeight: "700" },
+  modelChoiceText: { flex: 1, color: C.purple, fontSize: 12, fontWeight: "900" },
+  modelProtocolLabel: { color: C.muted, fontSize: 12, fontWeight: "800", marginTop: 10 },
   fetchModelsRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -2400,24 +2441,6 @@ const styles = StyleSheet.create({
     backgroundColor: C.purple,
   },
   fetchModelsText: { color: "#111827", fontSize: 12, fontWeight: "900" },
-  fetchModelsHint: { color: C.muted, fontSize: 11, fontWeight: "700", flex: 1 },
-  modelPickList: {
-    marginTop: 10,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: C.hairSoft,
-    backgroundColor: "rgba(255,255,255,.04)",
-    padding: 10,
-  },
-  modelPickTitle: { color: C.ink, fontSize: 12, fontWeight: "900", marginBottom: 8 },
-  modelPickScroll: { maxHeight: 220 },
-  modelPickItem: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingVertical: 7,
-  },
-  modelPickId: { color: C.ink, fontSize: 12, fontWeight: "700", flex: 1 },
   composerBottom: {
     flexDirection: "row",
     gap: 8,
@@ -3191,8 +3214,6 @@ const styles = StyleSheet.create({
     borderBottomColor: "rgba(255,255,255,.11)",
   },
   presets: { flexDirection: "row", gap: 8, marginTop: 12, marginBottom: 4 },
-  modelPresetScroll: { marginTop: 12, marginBottom: 4, maxWidth: "100%" },
-  modelPresetRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingRight: 20 },
   preset: {
     ...plain,
     borderRadius: 999,

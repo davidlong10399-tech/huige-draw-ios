@@ -1,5 +1,6 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { extractGeminiImageUrl } from './image-response';
+import { modelCatalogCategory, type ModelCatalogEntry } from './model-catalog';
 
 export const DEFAULT_API_BASE = 'https://pucoding.com';
 export const DEFAULT_IMAGE_MODEL = 'gpt-image-2.5-flare';
@@ -108,7 +109,7 @@ function normalizeGeminiBaseUrl(input: string) {
   return normalizeBaseUrl(input);
 }
 
-function headersFor(config: DirectApiConfig, json = true) {
+function headersFor(config: { apiKey: string }, json = true) {
   const headers: Record<string, string> = {};
   if (json) headers['Content-Type'] = 'application/json';
   if (config.apiKey?.trim()) headers.Authorization = `Bearer ${config.apiKey.trim()}`;
@@ -664,50 +665,96 @@ export async function optimizePrompt(config: DirectApiConfig, prompt: string) {
   return { optimized: raw || prompt, source: 'ai', model: config.assistantModel };
 }
 
-// 拉取可用模型列表：
-// - openai 协议：GET {base}/v1/models（GPT / Grok / 中转网关通用）
-// - gemini 协议：GET {base}/v1beta/models，按名称与能力过滤出图像模型
-const IMAGE_LIKE_MODEL = /image|imagen|dall-e|dalle|flux|stable-diffusion|sdxl|sd3|midjourney|recraft|ideogram|seedream|seededit|cogview|wanx|kolors|hidream|photon|banana/i;
 const MODELS_FETCH_TIMEOUT_MS = 60_000;
+const GEMINI_API_ORIGIN = /^https?:\/\/generativelanguage\.googleapis\.com(?::\d+)?(?=\/|$)/i;
+type ModelCatalogConfig = { apiBase: string; apiKey: string; signal?: AbortSignal };
 
-export async function fetchImageModels(config: { apiBase: string; apiKey: string; protocol?: ImageProtocol }): Promise<string[]> {
-  const protocol = config.protocol || 'openai';
-  if (protocol === 'gemini') {
-    const baseUrl = normalizeGeminiBaseUrl(config.apiBase);
-    const res = await fetchWithTimeout(`${baseUrl}/v1beta/models?pageSize=1000`, {
-      headers: geminiHeaders(config, false),
-    }, MODELS_FETCH_TIMEOUT_MS);
-    const text = await res.text();
-    let json: any = {};
-    try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text }; }
-    if (!res.ok || json.error) throw new Error(json.error?.message || json.error || json.raw || `HTTP ${res.status}`);
-    const models = Array.isArray(json.models) ? json.models : [];
-    const ids: string[] = models
-      .map((m: any) => {
-        const id = String(m?.name || '').replace(/^models\//, '').trim();
-        const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
-        return { id, imageLike: IMAGE_LIKE_MODEL.test(id) || methods.includes('predict') };
-      })
-      .filter((x: { id: string; imageLike: boolean }) => x.id && x.imageLike)
-      .map((x: { id: string }) => x.id);
-    return Array.from(new Set(ids)).sort();
+function modelMetadataList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+function normalizeCatalogModels(models: unknown[], source: ImageProtocol): ModelCatalogEntry[] {
+  const entries = new Map<string, ModelCatalogEntry>();
+  for (const value of models) {
+    const model = typeof value === 'string' ? { name: value } : (value as Json | null);
+    const id = firstString(model?.id) || firstString(model?.name).replace(/^models\//, '');
+    if (!id || entries.has(id)) continue;
+    const displayName = firstString(model?.displayName, model?.display_name, model?.name);
+    const label = displayName && displayName.replace(/^models\//, '') !== id ? displayName : undefined;
+    const modalities = modelMetadataList(model?.output_modalities ?? model?.outputModalities ?? model?.architecture?.output_modalities);
+    const methods = modelMetadataList(model?.supportedGenerationMethods);
+    entries.set(id, {
+      id,
+      protocol: source === 'gemini' ? 'gemini' : inferImageProtocol(id),
+      category: modelCatalogCategory(id, label, modalities, methods),
+      label,
+    });
   }
+  return [...entries.values()];
+}
+
+async function requestModelCatalogPage(url: string, headers: Record<string, string>, signal?: AbortSignal) {
+  if (signal?.aborted) throw new Error('已取消加载模型');
+  const res = await fetchWithTimeout(url, { headers, signal }, MODELS_FETCH_TIMEOUT_MS);
+  const json: Json | null = await res.json().catch(() => null);
+  if (signal?.aborted) throw new Error('已取消加载模型');
+  if (!res.ok || json?.error) throw new Error(firstString(json?.error?.message, json?.error) || `HTTP ${res.status}`);
+  const models = [json?.data, json?.models, json].find((value): value is unknown[] => Array.isArray(value));
+  if (!models) throw new Error('接口返回的模型列表格式无效');
+  return { models, nextPageToken: typeof json?.nextPageToken === 'string' ? json.nextPageToken : '' };
+}
+
+async function fetchOpenAiModelCatalog(baseUrl: string, config: ModelCatalogConfig): Promise<ModelCatalogEntry[]> {
+  const page = await requestModelCatalogPage(`${baseUrl}/v1/models`, headersFor(config, false), config.signal);
+  return normalizeCatalogModels(page.models, 'openai');
+}
+
+async function fetchGeminiModelCatalog(baseUrl: string, config: ModelCatalogConfig): Promise<ModelCatalogEntry[]> {
+  const headers = geminiHeaders(config, false);
+  const models: unknown[] = [];
+  const pageTokens = new Set<string>();
+  let pageToken = '';
+  do {
+    const query = pageToken ? `pageSize=1000&pageToken=${encodeURIComponent(pageToken)}` : 'pageSize=1000';
+    const page = await requestModelCatalogPage(`${baseUrl}/v1beta/models?${query}`, headers, config.signal);
+    models.push(...page.models);
+    pageToken = page.nextPageToken;
+    if (pageTokens.has(pageToken)) throw new Error('接口重复返回同一模型分页标记');
+    if (pageToken) pageTokens.add(pageToken);
+  } while (pageToken);
+  return normalizeCatalogModels(models, 'gemini');
+}
+
+export async function fetchModelCatalog(config: ModelCatalogConfig): Promise<ModelCatalogEntry[]> {
   const baseUrl = normalizeBaseUrl(config.apiBase);
-  const res = await fetchWithTimeout(`${baseUrl}/v1/models`, {
-    headers: headersFor(config as DirectApiConfig, false),
-  }, MODELS_FETCH_TIMEOUT_MS);
-  const text = await res.text();
-  let json: any = {};
-  try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text }; }
-  if (!res.ok || json.error) throw new Error(json.error?.message || json.error || json.raw || `HTTP ${res.status}`);
-  const pool = Array.isArray(json.data) ? json.data : Array.isArray(json.models) ? json.models : [];
-  const ids: string[] = pool
-    .map((m: any) => (typeof m === 'string' ? m : String(m?.id || m?.name || '').replace(/^models\//, '').trim()))
-    .filter(Boolean);
-  // 图像相关模型排前面，纯文本模型靠后，避免长列表里找不到生图模型。
-  return Array.from(new Set(ids))
-    .sort((a, b) => Number(IMAGE_LIKE_MODEL.test(b)) - Number(IMAGE_LIKE_MODEL.test(a)) || a.localeCompare(b))
-    .slice(0, 120);
+  const officialGeminiOrigin = GEMINI_API_ORIGIN.exec(baseUrl)?.[0];
+  if (officialGeminiOrigin) return fetchGeminiModelCatalog(officialGeminiOrigin, config);
+
+  // 网关通常列出所有模型，不受当前生图模型所用协议影响。
+  try {
+    return await fetchOpenAiModelCatalog(baseUrl, config);
+  } catch (openAiError) {
+    if (config.signal?.aborted) throw openAiError;
+    try {
+      return await fetchGeminiModelCatalog(baseUrl, config);
+    } catch (geminiError) {
+      if (config.signal?.aborted) throw geminiError;
+      const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+      throw new Error(`OpenAI 模型目录：${reason(openAiError)}\nGemini 模型目录：${reason(geminiError)}`);
+    }
+  }
+}
+
+export async function fetchImageModels(config: ModelCatalogConfig & { protocol?: ImageProtocol }): Promise<string[]> {
+  const baseUrl = normalizeBaseUrl(config.apiBase);
+  if (config.protocol === 'gemini') {
+    const entries = await fetchGeminiModelCatalog(baseUrl, config);
+    return entries.filter((entry) => entry.category === 'image').map((entry) => entry.id).sort();
+  }
+  const entries = await fetchOpenAiModelCatalog(baseUrl, config);
+  return entries.sort((a, b) => {
+    return Number(b.category === 'image') - Number(a.category === 'image') || a.id.localeCompare(b.id);
+  }).map((entry) => entry.id);
 }
 
 export async function health(config: DirectApiConfig) {
