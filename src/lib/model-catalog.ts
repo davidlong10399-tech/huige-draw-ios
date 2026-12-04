@@ -15,6 +15,10 @@ const IMAGE_MODEL_NAME = /image|imagine|imagen|dall-e|dalle|flux|stable-diffusio
 const TEXT_MODEL_NAME = /gpt|gemini|claude|grok|qwen|deepseek|llama|mistral|glm|chat|doubao|\bo[134](?:-|\s|$)/i;
 const OTHER_MODEL_NAME = /\b(?:embedding\w*|embed|rerank\w*|moderation|whisper|speech|tts|audio|realtime|transcri\w*|video|veo|sora|lyria)\b/i;
 
+export function isNovelAiImageModel(name: string): boolean {
+  return /\bnovelai[-_ ]?v[45](?=$|[.\s_-])/i.test(name);
+}
+
 export function modelCatalogCategory(
   id: string,
   label?: string,
@@ -30,7 +34,7 @@ export function modelCatalogCategory(
 
   const name = `${id} ${label || ''}`;
   if (OTHER_MODEL_NAME.test(name)) return 'other';
-  if (IMAGE_MODEL_NAME.test(name) || supportedMethods.includes('predict')) return 'image';
+  if (IMAGE_MODEL_NAME.test(name) || isNovelAiImageModel(name) || supportedMethods.includes('predict')) return 'image';
   if (TEXT_MODEL_NAME.test(name) || supportedMethods.includes('generateContent')) return 'text';
   return 'other';
 }

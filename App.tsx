@@ -52,13 +52,14 @@ import {
   RefImage,
 } from "./src/lib/api";
 import { ModelPicker, type ModelPickerItem } from "./src/components/ModelPicker";
-import type { ModelCatalogEntry } from "./src/lib/model-catalog";
+import { isNovelAiImageModel, type ModelCatalogEntry } from "./src/lib/model-catalog";
 
 declare const process: { env: Record<string, string | undefined> };
 
 type Mode = "generate" | "edit";
 type Tab = "create" | "gallery" | "profile";
 type SavedConfig = {
+  modelCatalogVersion?: number;
   imageApiBase?: string;
   imageApiKey?: string;
   imageModel?: string;
@@ -228,7 +229,10 @@ function savedImageModels(config: SavedConfig, activeId: string): ModelPickerIte
   for (const model of savedOptions) {
     const id = nonEmpty(model?.id);
     if (!id || models.has(id)) continue;
-    const { category, label, protocol } = model;
+    const { label, protocol } = model;
+    const category = !config.modelCatalogVersion && model.category === "other" && isNovelAiImageModel(id)
+      ? "image"
+      : model.category;
     models.set(id, {
       id,
       protocol: protocol === "openai" || protocol === "gemini" ? protocol : inferImageProtocol(id),
@@ -353,6 +357,7 @@ export default function App() {
   const [modelPicker, setModelPicker] = useState<"select" | "manage" | null>(null);
   const [fetchedImageModels, setFetchedImageModels] = useState<ModelCatalogEntry[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [catalogMessage, setCatalogMessage] = useState("");
   const fetchModelsAbortRef = useRef<AbortController | null>(null);
   const [imageQuality, setImageQuality] = useState<string>(DEFAULT_IMAGE_QUALITY);
   const [textApiBase, setTextApiBase] = useState(DEFAULT_TEXT_API_BASE);
@@ -544,6 +549,7 @@ export default function App() {
         imageQuality,
         imageProtocol,
         imageModels: imageModelOptions,
+        modelCatalogVersion: 1,
         textApiBase,
         textApiKey,
         textModel,
@@ -578,6 +584,7 @@ export default function App() {
 
   useEffect(() => {
     setFetchedImageModels([]);
+    setCatalogMessage("");
     setFetchingModels(false);
     return () => {
       fetchModelsAbortRef.current?.abort();
@@ -655,12 +662,14 @@ export default function App() {
 
   async function fetchModels() {
     if (!imageApiBase.trim() || !imageApiKey.trim()) {
-      return Alert.alert("先配置生图接口", "拉取模型需要先填写 Base 地址和 API Key。");
+      setCatalogMessage("请先填写生图接口的 Base 地址和 API Key。");
+      return;
     }
     if (fetchModelsAbortRef.current) return;
     const controller = new AbortController();
     fetchModelsAbortRef.current = controller;
     setFetchingModels(true);
+    setCatalogMessage("");
     try {
       const list = await fetchModelCatalog({
         apiBase: imageApiBase,
@@ -669,10 +678,14 @@ export default function App() {
       });
       if (controller.signal.aborted) return;
       setFetchedImageModels(list);
-      if (list.length) setModelPicker("manage");
-      else Alert.alert("未发现模型", "该接口返回的模型列表为空。你可以手动添加模型 ID。");
+      if (list.length) {
+        setCatalogMessage(`接口返回 ${list.length} 个模型。勾选后点「确认选择」，即可在创作页使用。`);
+        setModelPicker("manage");
+      } else {
+        setCatalogMessage("该接口返回了空模型列表。你可以手动添加模型 ID。");
+      }
     } catch (e: any) {
-      if (!controller.signal.aborted) Alert.alert("拉取模型失败", e?.message || String(e));
+      if (!controller.signal.aborted) setCatalogMessage(`拉取失败：${e?.message || String(e)}`);
     } finally {
       if (fetchModelsAbortRef.current === controller) {
         fetchModelsAbortRef.current = null;
@@ -1557,6 +1570,9 @@ export default function App() {
                         <Text style={styles.presetText}>管理模型 · {imageModelOptions.length}</Text>
                       </Pressable>
                     </View>
+                    {!!catalogMessage && (
+                      <Text accessibilityLiveRegion="polite" selectable style={styles.rowSub}>{catalogMessage}</Text>
+                    )}
                   </View>
                 )}
                 <Pressable

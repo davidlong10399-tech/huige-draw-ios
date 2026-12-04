@@ -28,7 +28,7 @@
         }
       },
       "icon": "./assets/icon.png",
-      "buildNumber": "20261201.1"
+      "buildNumber": "20261204.1"
     },
     "extra": {
       "defaultApiBase": "https://pucoding.com",
@@ -36,7 +36,7 @@
         "projectId": "22b8fa83-0b79-436f-a751-e3cd58a1a064"
       },
       "appVersion": "0.6.8",
-      "buildNumber": "20261201.1",
+      "buildNumber": "20261204.1",
       "buildLabel": "公开分享无默认 Key 版"
     },
     "icon": "./assets/icon.png",

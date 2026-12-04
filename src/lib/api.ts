@@ -101,7 +101,7 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
 }
 
 function normalizeBaseUrl(input: string) {
-  return String(input || '').trim().replace(/\/+$/, '').replace(/\/v1(?:beta)?$/, '');
+  return String(input || '').trim().replace(/\/+$/, '').replace(/\/v1(?:beta)?(?:\/models)?$/, '');
 }
 
 // Gemini 官方地址常带 /v1beta 后缀，统一剥掉后由各调用方自行拼版本段。
